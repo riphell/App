@@ -1,0 +1,856 @@
+-- ============================================================
+-- 独立自瞄 (提取自 111 的自瞄部分)
+-- 包含: FOV 圆圈 / 锁定红线 / M1 R 自瞄 / 技能自瞄 / 目标过滤
+-- 需要执行器支持 getrawmetatable / hookmetamethod / newcclosure / Drawing
+-- ============================================================
+
+local RunService = game:GetService("RunService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UIS = game:GetService("UserInputService")
+local LocalPlayer = Players.LocalPlayer
+
+local Settings = {
+    ShowFOV       = false,
+    FOV           = 150,
+    FOVMode       = "跟随鼠标",
+    M1R           = false,
+    Skill         = false,
+    Skills        = {"Z", "X", "C", "V", "F"},
+    Method        = "鼠标最近的玩家",
+    TargetPlayers = true,
+    TargetMobs    = false,
+    TeamCheck     = false,
+    ExcludePVP    = false,
+    ShowLine      = false,
+    Part          = "Head",
+    SelectedPlayer = "",
+    AutoZOnR      = true,
+}
+
+-- ==================== 加载 WindUI ====================
+print("[Aimbot] 开始加载")
+local WindUI
+do
+    local urls = {
+        "https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua",
+        "https://ghproxy.net/https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua",
+        "https://mirror.ghproxy.com/https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua",
+    }
+    local req = request or http_request or (syn and syn.request)
+    local source
+    for _, url in ipairs(urls) do
+        if req then
+            local ok, res = pcall(req, { Url = url })
+            if ok and type(res) == "table" and type(res.Body) == "string" and #res.Body > 0 then
+                source = res.Body
+                break
+            end
+        end
+        local ok, res = pcall(function() return game:HttpGet(url) end)
+        if ok and type(res) == "string" and #res > 0 then
+            source = res
+            break
+        end
+    end
+    if not source then
+        error("[Aimbot] 无法下载 WindUI, 请检查执行器 HTTP 权限/网络")
+    end
+    local fn, err = loadstring(source)
+    if not fn then
+        error("[Aimbot] WindUI 编译失败: " .. tostring(err))
+    end
+    WindUI = fn()
+    print("[Aimbot] WindUI 已加载")
+end
+
+local Window = WindUI:CreateWindow({
+    Title = "Aimbot",
+    Icon = "",
+    Author = "by Hell",
+    Folder = "WindUI",
+    Size = UDim2.fromOffset(520, 420),
+    Transparent = true,
+    Theme = "Dark",
+    Acrylic = false,
+    HideSearchBar = true,
+    SideBarWidth = 180,
+    ToggleKey = Enum.KeyCode.G,
+})
+local Tab = Window:Tab({ Title = "自瞄", Icon = "crosshair" })
+
+-- ==================== FOV 圆圈 / 红线 ====================
+local circle, line
+if Drawing then
+    circle = Drawing.new("Circle")
+    circle.Visible = false
+    circle.Color = Color3.fromRGB(255, 0, 0)
+    circle.Radius = Settings.FOV
+    circle.Thickness = 2
+    circle.Filled = false
+
+    line = Drawing.new("Line")
+    line.Thickness = 2
+    line.Color = Color3.fromRGB(255, 0, 0)
+    line.Transparency = 1
+    line.Visible = false
+else
+    warn("[Aimbot] 执行器不支持 Drawing, FOV 圆圈/红线不可用")
+end
+
+-- ==================== 工具函数 ====================
+local function IsAlive(character)
+    if not character then return false end
+    local hum = character:FindFirstChildOfClass("Humanoid")
+    return hum ~= nil and hum.Health > 0
+end
+
+local function GetPlayerList()
+    local list = {}
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            table.insert(list, player.Name)
+        end
+    end
+    table.sort(list)
+    return list
+end
+
+local function IsSilentAimAlly(player)
+    local main = LocalPlayer:FindFirstChild("PlayerGui") and LocalPlayer.PlayerGui:FindFirstChild("Main")
+    local frame = main and main:FindFirstChild("Allies")
+        and main.Allies:FindFirstChild("Container")
+        and main.Allies.Container:FindFirstChild("Allies")
+        and main.Allies.Container.Allies:FindFirstChild("ScrollingFrame")
+        and main.Allies.Container.Allies.ScrollingFrame:FindFirstChild("Frame")
+    if not frame then return false end
+    return frame:FindFirstChild(player.Name) ~= nil
+end
+
+local function IsSilentAimEnemy(player)
+    if not player or player == LocalPlayer then return false end
+    if IsSilentAimAlly(player) then return false end
+    local myTeam, targetTeam = LocalPlayer.Team, player.Team
+    if myTeam and targetTeam and myTeam.Name == "Marines" and targetTeam.Name == "Marines" then
+        return false
+    end
+    return true
+end
+
+local function GetAimOrigin()
+    local p = UIS:GetMouseLocation()
+    if Settings.FOVMode == "屏幕中心" or p.X <= 0 or p.Y <= 0 then
+        local v = workspace.CurrentCamera.ViewportSize
+        return Vector2.new(v.X / 2, v.Y / 2)
+    end
+    return p
+end
+
+local function GetTargetPart(character)
+    if not character then return nil end
+    return character:FindFirstChild(Settings.Part) or character:FindFirstChild("HumanoidRootPart")
+end
+
+local function IsPlayerAllowed(player)
+    if Settings.TeamCheck and not IsSilentAimEnemy(player) then return false end
+    if Settings.ExcludePVP and player:GetAttribute("PvpDisabled") == true then return false end
+    return true
+end
+
+-- ==================== 目标选择 ====================
+local currentTarget = nil
+
+local function GetClosestTargetToMouse()
+    local method = Settings.Method or "鼠标最近的玩家"
+
+    if method == "选择玩家" then
+        if not Settings.TargetPlayers then return nil end
+        local name = Settings.SelectedPlayer
+        if not name or name == "" then return nil end
+        local player = Players:FindFirstChild(name)
+        if not player or not IsPlayerAllowed(player) then return nil end
+        if not IsAlive(player.Character) then return nil end
+        return GetTargetPart(player.Character)
+    end
+
+    if method == "最近的玩家" then
+        local myChar = LocalPlayer.Character
+        local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+        if not myRoot then return nil end
+        local closest, shortest = nil, math.huge
+        local myPos = myRoot.Position
+
+        local function checkNearest(character)
+            if not IsAlive(character) then return end
+            local part = GetTargetPart(character)
+            if not part then return end
+            local d = (part.Position - myPos).Magnitude
+            if d < shortest then closest, shortest = part, d end
+        end
+
+        if Settings.TargetPlayers then
+            for _, player in ipairs(Players:GetPlayers()) do
+                if player ~= LocalPlayer and IsPlayerAllowed(player) then
+                    checkNearest(player.Character)
+                end
+            end
+        end
+        if Settings.TargetMobs and workspace:FindFirstChild("Enemies") then
+            for _, enemy in ipairs(workspace.Enemies:GetChildren()) do
+                checkNearest(enemy)
+            end
+        end
+        return closest
+    end
+
+    local origin = GetAimOrigin()
+    local closest, shortest = nil, math.huge
+
+    local function check(character)
+        if not IsAlive(character) then return end
+        local part = GetTargetPart(character)
+        if not part then return end
+        local pos, onScreen = workspace.CurrentCamera:WorldToViewportPoint(part.Position)
+        if onScreen then
+            local dist = (Vector2.new(pos.X, pos.Y) - origin).Magnitude
+            if dist <= Settings.FOV and dist < shortest then closest, shortest = part, dist end
+        end
+    end
+
+    if Settings.TargetPlayers then
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player ~= LocalPlayer and IsPlayerAllowed(player) then
+                check(player.Character)
+            end
+        end
+    end
+    if Settings.TargetMobs and workspace:FindFirstChild("Enemies") then
+        for _, enemy in ipairs(workspace.Enemies:GetChildren()) do
+            check(enemy)
+        end
+    end
+    return closest
+end
+
+-- ==================== 技能键跟踪 ====================
+local LastSkill = "Z"
+UIS.InputBegan:Connect(function(input)
+    if UIS:GetFocusedTextBox() then return end
+    local name = input.KeyCode.Name
+    if name == "Z" or name == "X" or name == "C" or name == "V" or name == "F" then
+        LastSkill = name
+    end
+end)
+
+local function IsSkillSelected(skillName)
+    local skills = Settings.Skills
+    if not skills then return true end
+    if type(skills) == "table" then
+        if next(skills) == nil then return false end
+        for _, v in pairs(skills) do
+            if v == skillName then return true end
+        end
+        return false
+    end
+    return true
+end
+
+local function IsCurrentSkillEnabled()
+    return IsSkillSelected(LastSkill)
+end
+
+-- ==================== 技能 Vector3 静默 ====================
+local mt = getrawmetatable(game)
+local oldNamecall = mt.__namecall
+setreadonly(mt, false)
+mt.__namecall = newcclosure(function(self, ...)
+    if not Settings.Skill then
+        return oldNamecall(self, ...)
+    end
+    local method = getnamecallmethod()
+    if method ~= "FireServer" and method ~= "InvokeServer" then
+        return oldNamecall(self, ...)
+    end
+    if not IsCurrentSkillEnabled() or not currentTarget then
+        return oldNamecall(self, ...)
+    end
+    local sName = tostring(self)
+    if sName ~= "RemoteEvent" and sName ~= "CommE" and sName ~= "RemoteFunction" then
+        return oldNamecall(self, ...)
+    end
+    local targetPos = currentTarget.Position
+    local args = {...}
+    for i, v in pairs(args) do
+        if typeof(v) == "Vector3" then
+            args[i] = targetPos
+        end
+    end
+    return oldNamecall(self, unpack(args))
+end)
+setreadonly(mt, true)
+
+-- ==================== Mouse 模块静默 ====================
+local MouseModuleInstance = ReplicatedStorage:FindFirstChild("Mouse")
+local MouseModule = nil
+if MouseModuleInstance then
+    pcall(function() MouseModule = require(MouseModuleInstance) end)
+end
+if MouseModule and typeof(MouseModule) == "table" then
+    pcall(function()
+        local realStore = { Hit = rawget(MouseModule, "Hit"), Target = rawget(MouseModule, "Target") }
+        local mmt = getrawmetatable(MouseModule)
+        if mmt then setreadonly(mmt, false) else mmt = {}; setmetatable(MouseModule, mmt) end
+        local oldIndexMM = mmt.__index
+        rawset(MouseModule, "Hit", nil)
+        rawset(MouseModule, "Target", nil)
+        mmt.__index = function(self, key)
+            if Settings.Skill and IsCurrentSkillEnabled() and currentTarget then
+                if key == "Hit" then return CFrame.new(currentTarget.Position) end
+                if key == "Target" then return currentTarget end
+            end
+            if key == "Hit" or key == "Target" then
+                return realStore[key]
+            end
+            if oldIndexMM then
+                return oldIndexMM(self, key)
+            end
+            return nil
+        end
+        mmt.__newindex = function(self, key, value)
+            if key == "Hit" or key == "Target" then realStore[key] = value else rawset(self, key, value) end
+        end
+        setreadonly(mmt, true)
+    end)
+end
+
+-- ==================== M1 R 静默 / 自动 Z 瞄准 ====================
+local mouse = LocalPlayer:GetMouse()
+local oldIndex
+pcall(function()
+    oldIndex = hookmetamethod(game, "__index", function(self, key)
+        if self ~= mouse then
+            return oldIndex(self, key)
+        end
+        if checkcaller and checkcaller() then
+            return oldIndex(self, key)
+        end
+
+        -- M1 R / 技能自瞄
+        if Settings.M1R and currentTarget and IsCurrentSkillEnabled() then
+            local tp = currentTarget.Position
+            local cp = workspace.CurrentCamera.CFrame.Position
+            if key == "Hit" then return CFrame.new(tp)
+            elseif key == "Target" then return currentTarget
+            elseif key == "UnitRay" then return Ray.new(cp, (tp - cp).Unit)
+            elseif key == "Origin" then return cp
+            elseif key == "Direction" then return (tp - cp).Unit
+            end
+        end
+
+        -- 手动 R → 自动 Z: 让 Z 技能读到的鼠标位置锁最近敌人
+        if Settings.AutoZOnR and (key == "Hit" or key == "Target") then
+            local nearest = GetNearestEnemyRoot()
+            if nearest then
+                if key == "Hit" then return CFrame.new(nearest.Position) end
+                return nearest
+            end
+        end
+
+        return oldIndex(self, key)
+    end)
+end)
+
+-- ==================== 每帧更新目标 / 画圈 / 红线 ====================
+RunService.RenderStepped:Connect(function()
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+
+    if circle and circle.Visible then
+        local p = GetAimOrigin()
+        circle.Radius = Settings.FOV
+        circle.Position = p
+    end
+
+    if not Settings.M1R and not Settings.Skill and not Settings.ShowLine then
+        currentTarget = nil
+        if line then line.Visible = false end
+        return
+    end
+
+    local p = GetAimOrigin()
+    currentTarget = (Settings.M1R or Settings.Skill) and GetClosestTargetToMouse() or nil
+
+    if line then
+        if Settings.ShowLine and currentTarget then
+            local pos, onScreen = cam:WorldToViewportPoint(currentTarget.Position)
+            if onScreen then
+                line.Visible = true
+                line.From = p
+                line.To = Vector2.new(pos.X, pos.Y)
+            else
+                line.Visible = false
+            end
+        else
+            line.Visible = false
+        end
+    end
+end)
+
+-- ==================== UI ====================
+local FOVSection = Tab:Section({ Title = "自瞄范围设置", Opened = true })
+
+FOVSection:Toggle({
+    Title = "显示 FOV 范围",
+    Value = Settings.ShowFOV,
+    Callback = function(v)
+        Settings.ShowFOV = v
+        if circle then circle.Visible = v end
+    end,
+})
+
+FOVSection:Dropdown({
+    Title = "FOV 位置",
+    Values = {"跟随鼠标", "屏幕中心"},
+    Value = Settings.FOVMode,
+    Callback = function(v) Settings.FOVMode = v end,
+})
+
+FOVSection:Slider({
+    Title = "FOV 半径大小",
+    Value = { Min = 10, Max = 1500, Default = Settings.FOV },
+    Callback = function(v) Settings.FOV = v end,
+})
+
+FOVSection:Colorpicker({
+    Title = "FOV 范围颜色",
+    Default = Color3.fromRGB(255, 0, 0),
+    Callback = function(v)
+        if circle then circle.Color = v end
+        if line then line.Color = v end
+    end,
+})
+
+Tab:Divider()
+local AimSection = Tab:Section({ Title = "自瞄设置", Opened = true })
+
+AimSection:Toggle({
+    Title = "M1 R 自瞄",
+    Value = Settings.M1R,
+    Callback = function(v) Settings.M1R = v end,
+})
+
+AimSection:Toggle({
+    Title = "技能自瞄",
+    Value = Settings.Skill,
+    Callback = function(v) Settings.Skill = v end,
+})
+
+AimSection:Dropdown({
+    Title = "指定技能自瞄",
+    Values = {"Z", "X", "C", "V", "F"},
+    Value = Settings.Skills,
+    Multi = true,
+    Callback = function(v) Settings.Skills = v end,
+})
+
+AimSection:Dropdown({
+    Title = "静默瞄准方法",
+    Values = {"鼠标最近的玩家", "最近的玩家", "选择玩家"},
+    Value = Settings.Method,
+    Callback = function(v) Settings.Method = v end,
+})
+
+AimSection:Toggle({
+    Title = "瞄准玩家",
+    Value = Settings.TargetPlayers,
+    Callback = function(v) Settings.TargetPlayers = v end,
+})
+
+AimSection:Toggle({
+    Title = "瞄准 NPC",
+    Value = Settings.TargetMobs,
+    Callback = function(v) Settings.TargetMobs = v end,
+})
+
+AimSection:Toggle({
+    Title = "团队检测",
+    Value = Settings.TeamCheck,
+    Callback = function(v) Settings.TeamCheck = v end,
+})
+
+AimSection:Toggle({
+    Title = "排除未开启pvp",
+    Value = Settings.ExcludePVP,
+    Callback = function(v) Settings.ExcludePVP = v end,
+})
+
+AimSection:Toggle({
+    Title = "显示锁定红线",
+    Value = Settings.ShowLine,
+    Callback = function(v) Settings.ShowLine = v end,
+})
+
+AimSection:Dropdown({
+    Title = "瞄准部位",
+    Values = {"HumanoidRootPart", "Head", "Torso", "UpperTorso", "LowerTorso"},
+    Value = Settings.Part,
+    Callback = function(v) Settings.Part = v end,
+})
+
+Tab:Divider()
+
+local PlayerDropdown = Tab:Dropdown({
+    Title = "选择瞄准玩家",
+    Values = GetPlayerList(),
+    Value = Settings.SelectedPlayer,
+    Callback = function(v) Settings.SelectedPlayer = v or "" end,
+})
+
+Tab:Button({
+    Title = "刷新玩家列表",
+    Callback = function()
+        if PlayerDropdown and PlayerDropdown.Refresh then
+            PlayerDropdown:Refresh(GetPlayerList(), true)
+        end
+    end,
+})
+
+print("[Aimbot] 已加载 | 右Shift 开关窗口")
+
+-- ==================== FFlag 优化 ====================
+do
+    local Lighting    = game:GetService("Lighting")
+    local UIS         = game:GetService("UserInputService")
+    local LocalPlayer = Players.LocalPlayer
+
+    local FLAGS = {
+        { "DFIntTaskSchedulerTargetFps", "240" },
+        { "FFlagDisablePostFx",          "True" },
+        { "FIntFRMMaxGrassDistance",     "0" },
+        { "FIntFRMMinGrassDistance",     "0" },
+        { "DebugFRMQualityLevelOverride","1" },
+        { "TextureQualityOverride",      "0" },
+    }
+
+    local enabled = false
+    local originals = {}
+    local savedLighting = {}
+    local savedQuality = nil
+    local savedFps = nil
+
+    local function fastFlagSetter()
+        return setfflag or set_fflag
+    end
+
+    local function fastFlagGetter()
+        return getfflag or get_fflag
+    end
+
+    local function ApplyFlags()
+        local setter = fastFlagSetter()
+        if type(setter) ~= "function" then
+            return 0
+        end
+
+        savedLighting.GlobalShadows = Lighting.GlobalShadows
+        savedLighting.FogEnd = Lighting.FogEnd
+        pcall(function() savedQuality = settings().Rendering.QualityLevel end)
+        if type(getfpscap) == "function" then
+            local ok, v = pcall(getfpscap)
+            if ok then savedFps = v end
+        end
+
+        originals = {}
+        local getter = fastFlagGetter()
+        if type(getter) == "function" then
+            for _, pair in ipairs(FLAGS) do
+                local ok, v = pcall(getter, pair[1])
+                if ok and v ~= nil then
+                    originals[pair[1]] = v
+                end
+            end
+        end
+
+        Lighting.GlobalShadows = false
+        Lighting.FogEnd = 9e9
+        pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+        if type(setfpscap) == "function" then pcall(setfpscap, 240) end
+
+        local applied = 0
+        for _, pair in ipairs(FLAGS) do
+            local ok, result = pcall(setter, pair[1], tostring(pair[2]))
+            if ok and result ~= false then
+                applied = applied + 1
+            end
+        end
+        return applied
+    end
+
+    local function RestoreFlags()
+        local setter = fastFlagSetter()
+        if type(setter) == "function" then
+            for name, value in pairs(originals) do
+                pcall(setter, name, tostring(value))
+            end
+        end
+        originals = {}
+
+        if savedLighting.GlobalShadows ~= nil then
+            Lighting.GlobalShadows = savedLighting.GlobalShadows
+        end
+        if savedLighting.FogEnd ~= nil then
+            Lighting.FogEnd = savedLighting.FogEnd
+        end
+        if savedQuality ~= nil then
+            pcall(function() settings().Rendering.QualityLevel = savedQuality end)
+        end
+        if savedFps ~= nil and type(setfpscap) == "function" then
+            pcall(setfpscap, savedFps)
+        end
+    end
+
+    local function SetEnabled(on)
+        enabled = on
+        if on then
+            return ApplyFlags()
+        else
+            RestoreFlags()
+            return 0
+        end
+    end
+
+    local ACCENT   = Color3.fromRGB(255, 190, 90)
+    local TXT      = Color3.fromRGB(236, 240, 250)
+    local TXT_SUB  = Color3.fromRGB(150, 158, 180)
+    local CARD     = Color3.fromRGB(44, 49, 64)
+    local PANEL_BG = Color3.fromRGB(26, 30, 42)
+    local GREEN    = Color3.fromRGB(70, 200, 130)
+
+    local parent = LocalPlayer:WaitForChild("PlayerGui")
+    local old = parent:FindFirstChild("FFlagGui")
+    if old then old:Destroy() end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "FFlagGui"
+    gui.ResetOnSpawn = false
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = parent
+
+    local panel = Instance.new("Frame")
+    panel.Size = UDim2.fromOffset(220, 118)
+    panel.Position = UDim2.fromOffset(60, 140)
+    panel.BackgroundColor3 = PANEL_BG
+    panel.BorderSizePixel = 0
+    panel.Active = true
+    panel.Parent = gui
+    Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 14)
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(60, 68, 90)
+    stroke.Transparency = 0.3
+    stroke.Parent = panel
+
+    local bar = Instance.new("Frame")
+    bar.Size = UDim2.new(1, 0, 0, 4)
+    bar.BackgroundColor3 = ACCENT
+    bar.BorderSizePixel = 0
+    bar.Parent = panel
+    Instance.new("UICorner", bar).CornerRadius = UDim.new(0, 14)
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -40, 0, 28)
+    title.Position = UDim2.fromOffset(14, 8)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 14
+    title.TextColor3 = TXT
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Text = "FFlag 优化"
+    title.Parent = panel
+
+    local close = Instance.new("TextButton")
+    close.Size = UDim2.fromOffset(20, 20)
+    close.Position = UDim2.new(1, -28, 0, 12)
+    close.BackgroundColor3 = CARD
+    close.BorderSizePixel = 0
+    close.Text = "×"
+    close.Font = Enum.Font.GothamBold
+    close.TextSize = 14
+    close.TextColor3 = TXT_SUB
+    close.Parent = panel
+    Instance.new("UICorner", close).CornerRadius = UDim.new(1, 0)
+    close.MouseButton1Click:Connect(function() gui.Enabled = false end)
+
+    local track = Instance.new("TextButton")
+    track.Size = UDim2.fromOffset(44, 22)
+    track.Position = UDim2.fromOffset(14, 46)
+    track.BackgroundColor3 = Color3.fromRGB(70, 76, 94)
+    track.BorderSizePixel = 0
+    track.Text = ""
+    track.AutoButtonColor = false
+    track.Parent = panel
+    Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.fromOffset(18, 18)
+    knob.Position = UDim2.fromOffset(2, 2)
+    knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    knob.BorderSizePixel = 0
+    knob.Parent = track
+    Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+    local stateLabel = Instance.new("TextLabel")
+    stateLabel.Size = UDim2.fromOffset(140, 20)
+    stateLabel.Position = UDim2.fromOffset(66, 47)
+    stateLabel.BackgroundTransparency = 1
+    stateLabel.Font = Enum.Font.GothamMedium
+    stateLabel.TextSize = 12
+    stateLabel.TextColor3 = TXT
+    stateLabel.TextXAlignment = Enum.TextXAlignment.Left
+    stateLabel.Text = "已关闭"
+    stateLabel.Parent = panel
+
+    local status = Instance.new("TextLabel")
+    status.Size = UDim2.new(1, -28, 0, 30)
+    status.Position = UDim2.fromOffset(14, 76)
+    status.BackgroundTransparency = 1
+    status.Font = Enum.Font.Code
+    status.TextSize = 11
+    status.TextColor3 = TXT_SUB
+    status.TextXAlignment = Enum.TextXAlignment.Left
+    status.TextWrapped = true
+    status.TextYAlignment = Enum.TextYAlignment.Top
+    status.Text = "6 条 FFlag | 240 FPS | Level01"
+    status.Parent = panel
+
+    local function refresh(on)
+        track.BackgroundColor3 = on and GREEN or Color3.fromRGB(70, 76, 94)
+        knob.Position = on and UDim2.new(1, -20, 0, 2) or UDim2.fromOffset(2, 2)
+        stateLabel.Text = on and "已开启" or "已关闭"
+    end
+
+    track.MouseButton1Click:Connect(function()
+        local on = not enabled
+        local applied = SetEnabled(on)
+        if on and applied == 0 and type(fastFlagSetter()) ~= "function" then
+            status.Text = "执行器不支持 setfflag"
+            status.TextColor3 = Color3.fromRGB(240, 150, 150)
+        else
+            status.TextColor3 = TXT_SUB
+            if on then
+                status.Text = string.format("已应用 %d/%d 条 FFlag", applied, #FLAGS)
+            else
+                status.Text = "已还原（部分 flag 需重进生效）"
+            end
+        end
+        refresh(on)
+    end)
+
+    local drag, dragStart, startPos
+    title.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 then
+            drag = true
+            dragStart = i.Position
+            startPos = panel.Position
+        end
+    end)
+    UIS.InputChanged:Connect(function(i)
+        if drag and i.UserInputType == Enum.UserInputType.MouseMovement then
+            local d = i.Position - dragStart
+            panel.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
+                                       startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end)
+    UIS.InputEnded:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 then drag = false end
+    end)
+
+    refresh(false)
+end
+
+-- ==================== 手动 R → 自动 Z (macro 原样) ====================
+--[[
+    手动 R → 自动秒按 Z 技能
+    ------------------------------------------------------------------
+    · 你手动按 R (瞬步) 的同一瞬间, 立即自动按 Z 技能 (不等待)
+    · 保留 Mouse.Hit / Mouse.Target 自瞄: Z 技能自动锁最近敌人
+    · 面板开关, 可拖动
+]]
+
+local Players            = game:GetService("Players")
+local UserInputService   = game:GetService("UserInputService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local LocalPlayer        = Players.LocalPlayer
+local Mouse              = LocalPlayer:GetMouse()
+
+getgenv().AutoZOnR = true   -- 默认开启
+
+-- ==================== 最近敌人 ====================
+local function getNearest()
+    local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not myRoot then return nil, 99999 end
+    local nearest, shortest = nil, math.huge
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character then
+            local hrp = p.Character:FindFirstChild("HumanoidRootPart")
+            local hum = p.Character:FindFirstChildOfClass("Humanoid")
+            if hrp and hum and hum.Health > 0 then
+                local d = (myRoot.Position - hrp.Position).Magnitude
+                if d < shortest then
+                    shortest = d
+                    nearest = p
+                end
+            end
+        end
+    end
+    return nearest, shortest
+end
+
+-- ==================== 自瞄: Mouse.Hit / Mouse.Target ====================
+do
+    local ok = pcall(function()
+        local oldIndex
+        oldIndex = hookmetamethod(game, "__index", function(self, key)
+            if getgenv().AutoZOnR and self == Mouse and (key == "Hit" or key == "Target") then
+                local nearest = getNearest()
+                if nearest and nearest.Character then
+                    local hrp = nearest.Character:FindFirstChild("HumanoidRootPart")
+                    if hrp then
+                        if key == "Hit" then return CFrame.new(hrp.Position) end
+                        if key == "Target" then return hrp end
+                    end
+                end
+            end
+            return oldIndex(self, key)
+        end)
+    end)
+    if not ok then warn("[R→Z] Mouse 自瞄 hook 失败, 仅自动按键") end
+end
+
+-- ==================== 按 Z ====================
+local function PressZ()
+    local ok = pcall(function()
+        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Z, false, game)
+        task.wait(0.03)
+        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Z, false, game)
+    end)
+    if not ok and type(keypress) == "function" then
+        pcall(function()
+            keypress(Enum.KeyCode.Z)
+            task.wait(0.03)
+            keyrelease(Enum.KeyCode.Z)
+        end)
+    end
+    print("[R→Z] 已自动按 Z")
+end
+
+-- ==================== 监听手动 R ====================
+local lastTrigger = 0
+UserInputService.InputBegan:Connect(function(input)
+    if input.KeyCode ~= Enum.KeyCode.R then return end
+    if not getgenv().AutoZOnR then return end
+    if UserInputService:GetFocusedTextBox() then return end
+    if tick() - lastTrigger < 0.1 then return end   -- 防连发
+    lastTrigger = tick()
+    PressZ()   -- 按下 R 的同一瞬间立即按 Z
+end)
+
+print("[手动R→自动Z] 已加载 | 按 R 瞬步后自动放 Z")
